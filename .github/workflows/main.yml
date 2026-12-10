@@ -1,0 +1,175 @@
+name: Build upstream AppImage
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-appimage
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      tags: ${{ steps.releases.outputs.tags }}
+    steps:
+      - name: Find new upstream releases
+        id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          releases=$(gh api --paginate --slurp 'repos/tvheadend/tvheadend/releases?per_page=100')
+          existing=$(gh api --paginate --slurp "repos/$REPOSITORY/releases?per_page=100")
+          tags=$(jq -cn --argjson upstream "$releases" --argjson existing "$existing" '
+            [$existing[][] | .tag_name] as $published |
+            [$upstream[][] | select(.draft == false and .published_at > "2017-05-22T12:07:10Z")
+              | .tag_name | select(("appimage-" + .) as $name | $published | index($name) | not)]
+            | unique')
+          while IFS= read -r tag; do
+            if [[ ! "$tag" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || ! git check-ref-format "refs/tags/appimage-$tag"; then
+              echo "Unsupported upstream tag: $tag" >&2
+              exit 1
+            fi
+          done < <(jq -r '.[]' <<< "$tags")
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+  appimage:
+    needs: discover
+    if: needs.discover.outputs.tags != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.discover.outputs.tags) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+
+      - name: Check out upstream release
+        id: source
+        env:
+          UPSTREAM_TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags https://github.com/tvheadend/tvheadend.git "refs/tags/$UPSTREAM_TAG"
+          commit=$(git rev-parse 'FETCH_HEAD^{commit}')
+          git checkout --detach "$commit"
+          git tag -f "$UPSTREAM_TAG" "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gettext pkg-config build-essential cmake git wget \
+            bzip2 ca-certificates python3 python3-requests libavahi-client-dev \
+            libssl-dev zlib1g-dev liburiparser-dev libpcre2-dev libdvbcsa-dev \
+            ffmpeg libavcodec-dev libavutil-dev libavformat-dev libswscale-dev \
+            libswresample-dev libavfilter-dev libavdevice-dev libx264-dev \
+            libx265-dev libvpx-dev libtheora-dev libvorbis-dev libopus-dev \
+            patchelf file xz-utils zsync binutils
+
+      - name: Build Tvheadend
+        run: |
+          set -euo pipefail
+          ./configure --enable-bundle --enable-vue_build --enable-libav \
+            --disable-ffmpeg_static --disable-hdhomerun_static --disable-pcloud_cache \
+            --disable-libx264_static --disable-libx265_static --disable-libvpx_static \
+            --disable-libtheora_static --disable-libvorbis_static --disable-libopus_static \
+            --prefix=/usr
+          make -j2
+
+      - name: Build AppImage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/tvheadend-appimage"
+          mkdir -p "$out"
+          gh release download v0.8.1 -R VHSgunzo/sharun -p sharun-x86_64-aio -D "$out"
+          gh release download 0.7.1 -R pkgforge-dev/appimagetool -p appimagetool-full-x86_64-linux -D "$out"
+          cd "$out"
+          printf '%s  %s\n' \
+            f35d4f59f2e0b1a5ec12ef126d78197fd4fd14c6f99b4b16dee6a5ddad6baa93 sharun-x86_64-aio \
+            072f5650fd6bc480f33598cddb1ac96a4676f41bb3f38cdef88d381ab1916d10 appimagetool-full-x86_64-linux \
+            | sha256sum -c
+          chmod +x sharun-x86_64-aio appimagetool-full-x86_64-linux
+          SHARUN="$out/sharun-x86_64-aio" ./sharun-x86_64-aio lib4bin \
+            --with-sharun --with-hooks --strip --dst-dir "$out/AppDir" \
+            "$GITHUB_WORKSPACE/build.linux/tvheadend"
+          ln AppDir/sharun AppDir/AppRun
+          printf 'tvheadend\n' > AppDir/.app
+          cp "$GITHUB_WORKSPACE/src/webui/static/img/logomid.png" AppDir/tvheadend.png
+          ln -s tvheadend.png AppDir/.DirIcon
+          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Tvheadend' \
+            'Comment=TV streaming server and recorder' 'Exec=tvheadend' \
+            'Icon=tvheadend' 'Terminal=true' 'Categories=AudioVideo;Video;' \
+            > AppDir/tvheadend.desktop
+          env -u GITHUB_REPOSITORY VERSION="$UPSTREAM_TAG" ./appimagetool-full-x86_64-linux \
+            --dwarfs-comp 'zstd:level=15 -S24 -B2' \
+            --name Tvheadend-x86_64.AppImage --output "$out" "$out/AppDir"
+          sha256sum Tvheadend-x86_64.AppImage > Tvheadend-x86_64.AppImage.sha256
+
+      - name: Check packaged server
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/tvheadend-appimage"
+          ./Tvheadend-x86_64.AppImage --appimage-extract-and-run --version
+          python3 - <<'PY'
+          import gzip
+          import pathlib
+          import re
+          import socket
+          import subprocess
+          import time
+          import urllib.request
+
+          ports = [socket.socket() for _ in range(2)]
+          for sock in ports:
+              sock.bind(("127.0.0.1", 0))
+          http, htsp = [sock.getsockname()[1] for sock in ports]
+          for sock in ports:
+              sock.close()
+          args = ["./Tvheadend-x86_64.AppImage", "--appimage-extract-and-run",
+                  "-C", "-c", str(pathlib.Path.cwd() / "test-config"),
+                  "-b", "127.0.0.1", "--http_port", str(http),
+                  "--htsp_port", str(htsp), "--nosatipcli", "-a", "-1"]
+          with open("test.log", "w") as log:
+              process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+              try:
+                  for _ in range(120):
+                      if process.poll() is not None:
+                          raise RuntimeError(f"server exited: {process.returncode}")
+                      try:
+                          with urllib.request.urlopen(f"http://127.0.0.1:{http}/", timeout=1) as response:
+                              data = response.read()
+                              if data.startswith(b"\x1f\x8b"):
+                                  data = gzip.decompress(data)
+                              if response.status != 200 or b"tvheadend" not in data.lower():
+                                  raise RuntimeError("unexpected web interface response")
+                              assets = re.findall(rb'(?:src|href)="\./(assets/[^"]+)"', data)
+                              if len(assets) < 2:
+                                  raise RuntimeError("missing web interface assets")
+                              for asset in assets:
+                                  url = f"http://127.0.0.1:{http}/gui/static/{asset.decode()}"
+                                  with urllib.request.urlopen(url, timeout=5) as resource:
+                                      if resource.status != 200 or not resource.read():
+                                          raise RuntimeError(f"failed to load {url}")
+                              break
+                      except OSError:
+                          time.sleep(0.5)
+                  else:
+                      raise RuntimeError("server did not
